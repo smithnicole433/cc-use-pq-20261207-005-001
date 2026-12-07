@@ -3,6 +3,7 @@ import { Database, event } from './database.js';
 import { Reports } from './reports.js';
 import { Dispatch } from '../exchange/dispatch.js';
 import { Intake } from '../exchange/intake.js';
+import { Recall } from './recall.js';
 import { reconcile } from './reconcile.js';
 import { referralView } from './case-view.js';
 import { shape, validateIdentity, publicCard, hash, id, int } from '../exchange/wire.js';
@@ -16,6 +17,7 @@ export class ExchangeDesk {
     this.reports = new Reports(this.db, identity.institution);
     this.dispatch = new Dispatch(this.db, this.identity, this.authority, this.reports);
     this.intake = new Intake(this.db, this.identity, this.authority, this.reports);
+    this.recall = new Recall(this.db, this.identity, this.authority, this.dispatch, this.intake);
   }
 
   close() {
@@ -95,6 +97,31 @@ export class ExchangeDesk {
 
   acknowledge(receipt) {
     return this.change('receipt-record', (now) => this.dispatch.acceptReceipt(receipt, now));
+  }
+
+  recallOpen(input) {
+    return this.change('withdrawal-open', (now) => this.recall.open(input, now));
+  }
+
+  recallReceive(notice) {
+    return this.change('withdrawal-receive', (now) => this.recall.receive(notice, now));
+  }
+
+  recallConfirm(input) {
+    return this.change('withdrawal-confirm', (now) => this.recall.confirm(input, now));
+  }
+
+  recallStatus(input) {
+    shape(input, ['peer', 'message']);
+    return this.db.read(() => this.recall.status(input));
+  }
+
+  withdrawals(query = {}) {
+    return this.recall.list(query);
+  }
+
+  withdrawalDetail(input) {
+    return this.db.read(() => this.recall.details(input));
   }
 
   peers() {

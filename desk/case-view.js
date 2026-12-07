@@ -14,7 +14,9 @@ export function referralView(db, input) {
         AND newer.version>r.version)
     ORDER BY r.report`, referral, peer);
   const outgoing = db.all(`SELECT o.message,o.report,o.version,o.state,o.stop_reason AS stopReason,
-      o.receipt_at AS receiptAt
+      o.receipt_at AS receiptAt,
+      (SELECT wm.withdrawal_id FROM withdrawal_messages wm WHERE wm.peer=o.peer AND wm.message=o.message
+        AND wm.direction='out') AS withdrawalId
     FROM outgoing o JOIN reports r ON r.report=o.report AND r.version=o.version
     WHERE r.referral=? AND o.peer=? ORDER BY o.report,o.version,o.message`, referral, peer);
   return { referral, peer, permits, current, outgoing };

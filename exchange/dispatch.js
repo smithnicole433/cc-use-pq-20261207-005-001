@@ -150,6 +150,16 @@ export class Dispatch {
         return event(row.message, metadata(row), { digest: hash(receipt), late: true });
       }
     }
+    // 撤回处置证据已确认未应用时，后到的正式应用回执不能改写真实办理结果。
+    if (body.outcome === 'APPLIED' || body.outcome === 'ALREADY_CURRENT') {
+      const binding = this.db.one(`SELECT m.disposition AS disposition, w.response_hash AS response_hash
+        FROM withdrawal_messages m JOIN withdrawals w
+          ON w.id=m.withdrawal_id AND w.direction=m.direction AND w.peer=m.peer
+        WHERE m.peer=? AND m.message=? AND m.direction='out'`, row.peer, row.message);
+      ensure(!binding || binding.response_hash === null
+        || binding.disposition === 'APPLIED', 'WITHDRAWAL_CONFLICT',
+        '该送件撤回已确认未应用，正式应用回执与处置证据冲突');
+    }
     let state;
     if (body.outcome === 'DEFERRED') {
       state = row.state === 'STOPPED' ? row.state : 'DEFERRED';
@@ -176,6 +186,16 @@ export class Dispatch {
 
   details(message) {
     const row = this.row(message);
-    return { ...metadata(row), receipt: row.receipt ? parse(row.receipt) : null };
+    const binding = this.db.one(`SELECT w.id AS withdrawal_id,w.response_hash AS response_hash,m.disposition AS disposition
+      FROM withdrawal_messages m JOIN withdrawals w
+        ON w.id=m.withdrawal_id AND w.direction=m.direction AND w.peer=m.peer
+      WHERE m.peer=? AND m.message=? AND m.direction='out'`, row.peer, row.message);
+    const withdrawal = binding
+      ? {
+          id: binding.withdrawal_id,
+          state: binding.response_hash === null ? 'PENDING' : (binding.disposition ?? 'PENDING'),
+        }
+      : null;
+    return { ...metadata(row), withdrawal, receipt: row.receipt ? parse(row.receipt) : null };
   }
 }

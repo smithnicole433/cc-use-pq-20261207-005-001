@@ -1,4 +1,6 @@
-import { checkEnvelope, checkReceipt, ensure, hash, publicCard } from '../exchange/wire.js';
+import {
+  checkEnvelope, checkReceipt, checkWithdrawal, checkWithdrawalResponse, ensure, hash, publicCard,
+} from '../exchange/wire.js';
 import { parse } from './database.js';
 
 function integrity(condition, message) {
@@ -102,11 +104,105 @@ function verifyReportChains(rows, received) {
   return rows.length;
 }
 
+function reconcileWithdrawals(db, authority, identity) {
+  let outgoing = 0;
+  let incoming = 0;
+  let confirmed = 0;
+  for (const row of db.all('SELECT * FROM withdrawals ORDER BY created,id')) {
+    const notice = parse(row.notice);
+    const messages = db.all(`SELECT * FROM withdrawal_messages WHERE withdrawal_id=? AND direction=? AND peer=?
+      ORDER BY ordinal`, row.id, row.direction, row.peer);
+    integrity(hash(notice) === row.notice_hash, '撤回通知摘要与登记不符');
+    integrity(messages.length === notice.body.messages.length
+      && messages.every((entry, index) => entry.message === notice.body.messages[index]),
+      '撤回送件清单与通知正文不符');
+    if (row.direction === 'out') {
+      outgoing++;
+      const peerCard = authority.peer(row.peer, false);
+      checkWithdrawal(notice, publicCard(identity), peerCard);
+      integrity(notice.body.from === identity.institution && notice.body.to === row.peer, '撤回通知机构绑定不符');
+      const grant = authority.requireGrant(row.grant_id, 'out');
+      integrity(grant.withdrawn !== null, '已提出在途撤回的发送许可未停发');
+      for (const entry of messages) {
+        const sent = db.one('SELECT grant_id FROM outgoing WHERE message=?', entry.message);
+        integrity(sent && sent.grant_id === row.grant_id, '撤回送件不属于所声明的发送许可');
+      }
+      if (row.response !== null) {
+        confirmed++;
+        const response = parse(row.response);
+        integrity(hash(response) === row.response_hash, '撤回答复摘要与登记不符');
+        const body = checkWithdrawalResponse(response, peerCard, identity);
+        integrity(body.id === row.id && body.results.length === messages.length, '撤回答复覆盖范围与原撤回不符');
+        const byMessage = new Map(body.results.map((result) => [result.message, result]));
+        for (const entry of messages) {
+          const result = byMessage.get(entry.message);
+          integrity(result && result.disposition === entry.disposition && result.reason === entry.reason,
+            '撤回逐件处置与登记结果不符');
+          if (result.disposition === 'NOT_RECEIVED') {
+            integrity(result.receipt === undefined, '未收到来件不应附处置回执');
+          } else {
+            integrity(result.receipt !== undefined, '已办理来件缺少处置回执');
+            const sent = db.one('SELECT packet_hash FROM outgoing WHERE message=?', entry.message);
+            integrity(result.receipt.body.packetHash === sent.packet_hash, '撤回处置回执未绑定原送件');
+          }
+        }
+      }
+    } else {
+      incoming++;
+      const peerCard = authority.peer(row.peer, false);
+      checkWithdrawal(notice, peerCard, publicCard(identity));
+      integrity(notice.body.to === identity.institution && notice.body.from === row.peer, '撤回通知机构绑定不符');
+      const grant = authority.requireGrant(row.grant_id, 'in');
+      integrity(grant.peer === row.peer && grant.referral === row.referral
+        && grant.subject === row.subject && grant.purpose === row.purpose, '撤回范围与接收许可不一致');
+      integrity(row.response !== null && row.response_hash !== null && row.responded_at !== null,
+        '接收侧撤回必须留存处置答复');
+      const response = parse(row.response);
+      integrity(hash(response) === row.response_hash, '撤回答复摘要与登记不符');
+      const body = checkWithdrawalResponse(response, publicCard(identity), peerCard);
+      for (const entry of messages) {
+        const target = db.one('SELECT withdrawal_id FROM withdrawal_targets WHERE peer=? AND message=?',
+          row.peer, entry.message);
+        integrity(target && target.withdrawal_id === row.id, '撤回目标缺少阻断登记');
+        const held = db.one('SELECT outcome,reason FROM incoming WHERE peer=? AND message=?', row.peer, entry.message);
+        const result = body.results.find((candidate) => candidate.message === entry.message);
+        integrity(result, '撤回答复缺少逐件处置');
+        integrity(entry.disposition === result.disposition && entry.reason === result.reason,
+          '撤回逐件处置与登记结果不符');
+        if (!held) {
+          integrity(result.disposition === 'NOT_RECEIVED' && result.receipt === undefined,
+            '无来件记录的撤回处置应为未收到');
+        } else if (held.outcome === 'APPLIED' || held.outcome === 'ALREADY_CURRENT') {
+          integrity(result.disposition === 'APPLIED', '已正式采用的来件必须如实告知先前已应用');
+          const received = db.one(`SELECT grant_id,referral,subject FROM received_reports
+            WHERE peer=? AND source_message=?`, row.peer, entry.message);
+          integrity(received && received.grant_id === row.grant_id
+            && received.referral === row.referral && received.subject === row.subject,
+            '撤回所声明范围与正式采用记录不一致');
+        } else {
+          integrity(result.disposition === 'NOT_APPLIED' && held.outcome === 'REJECTED',
+            '未采用来件的撤回处置与收件终局不符');
+          integrity(held.reason === result.reason, '未采用来件的撤回理由与收件终局不符');
+        }
+      }
+    }
+  }
+  const targets = db.all('SELECT * FROM withdrawal_targets');
+  for (const target of targets) {
+    const binding = db.one(`SELECT withdrawal_id,direction FROM withdrawal_messages
+      WHERE peer=? AND message=?`, target.peer, target.message);
+    integrity(binding && binding.withdrawal_id === target.withdrawal_id && binding.direction === 'in',
+      '撤回阻断目标没有对应的接收侧撤回登记');
+  }
+  return { outgoing, incoming, confirmed, targets: targets.length };
+}
+
 export function reconcile(db, authority, identity) {
   return db.read(() => {
     const audit = db.verifyAudit();
     const send = reconcileOutgoing(db, authority, identity);
     const receive = reconcileIncoming(db, authority, identity);
+    const withdrawals = reconcileWithdrawals(db, authority, identity);
     const issuedVersions = verifyReportChains(db.all('SELECT * FROM reports ORDER BY report,version'), false);
     const receivedVersions = verifyReportChains(db.all('SELECT * FROM received_reports ORDER BY peer,report,version'), true);
     for (const grant of authority.listGrants()) {
@@ -124,6 +220,6 @@ export function reconcile(db, authority, identity) {
         '正式收取关联许可范围不一致');
     }
     integrity(receivedVersions === receive.applied, '正式报告版本与有效收取次数不符');
-    return { audit, send, receive, issuedVersions, receivedVersions };
+    return { audit, send, receive, withdrawals, issuedVersions, receivedVersions };
   });
 }

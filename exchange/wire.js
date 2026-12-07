@@ -139,8 +139,14 @@ export function validateIdentity(input) {
   return input;
 }
 
+export const outcomes = ['APPLIED', 'ALREADY_CURRENT', 'REJECTED', 'DEFERRED'];
+
 const envelopeProtocol = 'referral-envelope/1';
 const receiptProtocol = 'referral-receipt/1';
+const withdrawalProtocol = 'referral-withdrawal/1';
+const withdrawalReceiptProtocol = 'referral-withdrawal-receipt/1';
+export const withdrawalDispositions = ['APPLIED', 'NOT_APPLIED', 'NOT_RECEIVED'];
+const maxWithdrawalMessages = 100;
 
 function signed(protocol, data, key) {
   return sign(null, Buffer.from(canonical([protocol, data])), loadKey(key, 'ed25519', true)).toString('base64');
@@ -228,8 +234,6 @@ export function openEnvelope(input, receiver, sender) {
   }
 }
 
-export const outcomes = ['APPLIED', 'ALREADY_CURRENT', 'REJECTED', 'DEFERRED'];
-
 function receiptBody(input) {
   shape(input, ['from', 'to', 'message', 'packetHash', 'outcome', 'reason', 'time']);
   id(input.from);
@@ -261,5 +265,92 @@ export function checkReceipt(receipt, sender, receiver) {
   const body = receiptBody(receipt.body);
   ensure(body.from === sender.institution && body.to === receiver.institution, 'ROUTE', '回执机构绑定不符');
   authentic(receiptProtocol, body, receipt.signature, sender.signPublic);
+  return body;
+}
+
+export function withdrawalBody(input) {
+  shape(input, ['id', 'from', 'to', 'grantId', 'referral', 'subject', 'purpose', 'reason', 'messages', 'time']);
+  id(input.id);
+  id(input.from);
+  id(input.to);
+  id(input.grantId);
+  id(input.referral);
+  id(input.subject);
+  id(input.purpose);
+  text(input.reason, 300);
+  int(input.time);
+  ensure(Array.isArray(input.messages) && input.messages.length >= 1 && input.messages.length <= maxWithdrawalMessages,
+    'FORMAT', '撤回送件清单为空或超出上限');
+  const unique = new Set();
+  for (const message of input.messages) {
+    id(message);
+    ensure(!unique.has(message), 'FORMAT', '撤回清单存在重复送件');
+    unique.add(message);
+  }
+  return input;
+}
+
+export function sealWithdrawal(body, identity) {
+  withdrawalBody(body);
+  return { protocol: withdrawalProtocol, body, signature: signed(withdrawalProtocol, body, identity.signPrivate) };
+}
+
+export function checkWithdrawal(notice, sender, receiver) {
+  shape(notice, ['protocol', 'body', 'signature']);
+  ensure(notice.protocol === withdrawalProtocol, 'FORMAT', '无法识别撤回版本');
+  const body = withdrawalBody(notice.body);
+  ensure(body.from === sender.institution && body.to === receiver.institution, 'ROUTE', '撤回机构绑定不符');
+  authentic(withdrawalProtocol, body, notice.signature, sender.signPublic);
+  return body;
+}
+
+function withdrawalResultEntry(input) {
+  shape(input, ['message', 'disposition', 'reason'], ['receipt']);
+  id(input.message);
+  ensure(withdrawalDispositions.includes(input.disposition), 'FORMAT', '撤回处置状态无效');
+  id(input.reason);
+  if (input.receipt !== undefined) {
+    ensure(input.disposition !== 'NOT_RECEIVED', 'FORMAT', '未收到的来件不能附回执');
+    shape(input.receipt, ['protocol', 'body', 'signature']);
+    receiptBody(input.receipt.body);
+  } else {
+    ensure(input.disposition === 'NOT_RECEIVED', 'FORMAT', '已办理来件缺少处置回执');
+  }
+  return input;
+}
+
+export function withdrawalResponseBody(input) {
+  shape(input, ['id', 'from', 'to', 'grantId', 'results', 'time']);
+  id(input.id);
+  id(input.from);
+  id(input.to);
+  id(input.grantId);
+  int(input.time);
+  ensure(Array.isArray(input.results) && input.results.length >= 1 && input.results.length <= maxWithdrawalMessages,
+    'FORMAT', '撤回答复结果为空或超出上限');
+  const seen = new Set();
+  for (const result of input.results) {
+    withdrawalResultEntry(result);
+    ensure(!seen.has(result.message), 'FORMAT', '撤回答复存在重复送件');
+    seen.add(result.message);
+  }
+  return input;
+}
+
+export function sealWithdrawalResponse(body, identity) {
+  withdrawalResponseBody(body);
+  return {
+    protocol: withdrawalReceiptProtocol,
+    body,
+    signature: signed(withdrawalReceiptProtocol, body, identity.signPrivate),
+  };
+}
+
+export function checkWithdrawalResponse(response, sender, receiver) {
+  shape(response, ['protocol', 'body', 'signature']);
+  ensure(response.protocol === withdrawalReceiptProtocol, 'FORMAT', '无法识别撤回答复版本');
+  const body = withdrawalResponseBody(response.body);
+  ensure(body.from === sender.institution && body.to === receiver.institution, 'ROUTE', '撤回答复机构绑定不符');
+  authentic(withdrawalReceiptProtocol, body, response.signature, sender.signPublic);
   return body;
 }

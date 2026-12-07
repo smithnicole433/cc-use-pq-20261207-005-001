@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ExchangeDesk } from '../desk/clinic.js';
@@ -83,9 +83,104 @@ function exchange(directory) {
   }
 }
 
+// 第二阶段：密封件已取出之后的在途撤回。原始件已正式采用，修订件仍在待重审，
+// 另一份送件从未到达；撤回答复必须逐件区分先前已应用、未应用与未收到。
+function withdrawal(directory) {
+  const environment = setup(directory);
+  const lab = environment.open('lab');
+  let hospital = environment.open('hospital');
+  try {
+    lab.connect(hospital.card());
+    hospital.connect(lab.card());
+    const access = {
+      id: 'recall-consult',
+      referral: 'recall-referral',
+      subject: 'person-token',
+      purpose: 'consultation',
+      starts: environment.now - 1000,
+      ends: environment.now + 60_000,
+      allowance: 4,
+    };
+    lab.grant({ ...access, peer: hospital.card().institution, direction: 'out' });
+    hospital.grant({ ...access, peer: lab.card().institution, direction: 'in' });
+    const base = { report: 'recall-report', referral: access.referral, subject: access.subject };
+    signReportAt(lab, 0, '撤回演示原始结论', base);
+    signReportAt(lab, 1, '撤回演示修订结论', base);
+    signReportAt(lab, 2, '撤回演示补充结论', base);
+
+    const original = lab.prepare({ grantId: access.id, report: base.report, version: 1, ttlMs: 30_000 });
+    const revision = lab.prepare({ grantId: access.id, report: base.report, version: 2, ttlMs: 30_000 });
+    const undelivered = lab.prepare({ grantId: access.id, report: base.report, version: 3, ttlMs: 30_000 });
+    const originalPacket = lab.offer({ message: original.message }).packet;
+    const revisionPacket = lab.offer({ message: revision.message }).packet;
+    // undelivered 从未 offer/送达，用于演示 NOT_RECEIVED 处置。
+    assert.equal(undelivered.state, 'READY');
+
+    // 修订件先到而暂存；原始件随后正式采用，成为不可撤回的已应用数据。
+    const held = hospital.receive(revisionPacket);
+    assert.equal(held.outcome, 'DEFERRED');
+    const applied = hospital.receive(originalPacket);
+    assert.equal(applied.outcome, 'APPLIED');
+
+    // 实验室本地停发并提出在途撤回，默认覆盖该许可下的全部送件（含一份从未送达的）。
+    const opened = lab.recallOpen({
+      peer: hospital.card().institution,
+      grantId: access.id,
+      reason: '患者撤回后续披露',
+    });
+    assert.equal(lab.recallStatus({ peer: hospital.card().institution, message: original.message }).state,
+      'PENDING');
+    assert.equal(lab.offer({ message: revision.message }).packet, undefined);
+
+    const answer = hospital.recallReceive(opened.notice);
+    const dispositions = Object.fromEntries(
+      answer.response.body.results.map((result) => [result.message, result.disposition]),
+    );
+    assert.equal(dispositions[original.message], 'APPLIED');
+    assert.equal(dispositions[revision.message], 'NOT_APPLIED');
+    // 暂存修订已被撤回关闭，即使前序已齐也不得再进入可用报告。
+    const closed = hospital.retry({ peer: lab.card().institution, message: revision.message });
+    assert.equal(closed.outcome, 'REJECTED');
+    assert.equal(closed.reason, 'WITHDRAWN');
+    assert.equal(hospital.report({ peer: lab.card().institution, report: base.report }).version, 1);
+
+    // 重开两端账本后，实验室仍可凭签名答复核验真实办理结果。
+    hospital.close();
+    hospital = environment.open('hospital');
+    assert.deepEqual(hospital.recallReceive(opened.notice).response, answer.response);
+    lab.recallConfirm({ peer: hospital.card().institution, response: answer.response });
+    const statuses = answer.response.body.results.map((result) => lab.recallStatus({
+      peer: hospital.card().institution,
+      message: result.message,
+    }).state);
+    assert.deepEqual([...statuses].sort(), ['APPLIED', 'NOT_APPLIED', 'NOT_RECEIVED']);
+    return {
+      dispositions,
+      confirmedStates: statuses,
+      retainedReportVersion: hospital.report({ peer: lab.card().institution, report: base.report }).version,
+      receiverAudit: hospital.verify(),
+      senderAudit: lab.verify(),
+    };
+  } finally {
+    lab.close();
+    hospital?.close();
+  }
+}
+
+function signReportAt(desk, expectedVersion, summary, base) {
+  return desk.issue({ ...base, expectedVersion, content: { kind: 'synthetic-lab-summary', summary } });
+}
+
 const directory = mkdtempSync(join(tmpdir(), 'clinical-exchange-demo-'));
 try {
-  console.log(JSON.stringify(exchange(directory), null, 2));
+  const redeliveryPath = join(directory, 'redelivery');
+  const withdrawalPath = join(directory, 'withdrawal');
+  mkdirSync(redeliveryPath);
+  mkdirSync(withdrawalPath);
+  console.log(JSON.stringify({
+    orderedRedelivery: exchange(redeliveryPath),
+    inTransitWithdrawal: withdrawal(withdrawalPath),
+  }, null, 2));
 } finally {
   rmSync(directory, { force: true, recursive: true });
 }

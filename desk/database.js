@@ -93,6 +93,44 @@ CREATE TABLE IF NOT EXISTS received_reports (
         DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 CREATE INDEX IF NOT EXISTS received_referral ON received_reports(referral, peer, report, version);
+CREATE TABLE IF NOT EXISTS withdrawals (
+    id TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK(direction IN ('out', 'in')),
+    peer TEXT NOT NULL REFERENCES peers(institution),
+    grant_id TEXT NOT NULL,
+    referral TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    notice TEXT NOT NULL,
+    notice_hash TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    response TEXT,
+    response_hash TEXT,
+    responded_at INTEGER,
+    PRIMARY KEY(id, direction, peer)
+) STRICT;
+CREATE TABLE IF NOT EXISTS withdrawal_messages (
+    withdrawal_id TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    message TEXT NOT NULL,
+    disposition TEXT,
+    reason TEXT,
+    PRIMARY KEY(withdrawal_id, direction, peer, ordinal),
+    UNIQUE(peer, message),
+    FOREIGN KEY(withdrawal_id, direction, peer) REFERENCES withdrawals(id, direction, peer)
+        DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE TABLE IF NOT EXISTS withdrawal_targets (
+    peer TEXT NOT NULL,
+    message TEXT NOT NULL,
+    withdrawal_id TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    PRIMARY KEY(peer, message)
+) STRICT;
+CREATE INDEX IF NOT EXISTS withdrawal_target_lookup ON withdrawal_targets(peer, message);
 CREATE TABLE IF NOT EXISTS audit (
     number INTEGER PRIMARY KEY,
     time INTEGER NOT NULL,

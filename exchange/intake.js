@@ -1,5 +1,5 @@
 import {
-  closeReceipt, envelopeRoute, ensure, hash, id, int, openEnvelope, shape,
+  checkEnvelope, closeReceipt, envelopeRoute, ensure, hash, id, int, openEnvelope, shape,
 } from './wire.js';
 import { event, json, parse } from '../desk/database.js';
 import { validateReport } from '../desk/reports.js';
@@ -84,6 +84,15 @@ export class Intake {
       return event(header.message, { ...incomingSummary(previous), receipt: parse(previous.receipt) },
         { digest, replay: true });
     }
+    // 已纳入在途撤回的送件不得再被采用：重复、重叠或乱序重送都只能得到撤回终局。
+    const target = this.db.one('SELECT withdrawal_id FROM withdrawal_targets WHERE peer=? AND message=?',
+      header.from, header.message);
+    if (target && (!previous || previous.outcome === 'DEFERRED')) {
+      // 即使拒绝也先核验来源签名，避免未认证方诱导本机构为撤回目标签发回执；不解密正文。
+      const targetPeer = this.authority.peer(header.from, false);
+      checkEnvelope(packet, targetPeer, this.identity.institution);
+      return this.closeTargeted(header.from, header.message, packet, digest, now);
+    }
     const peer = this.authority.peer(header.from, false);
     const payload = openEnvelope(packet, this.identity, peer);
     ensure(!previous || previous.packet_hash === digest, 'MESSAGE_CONFLICT', '同一送件标识的密文不同');
@@ -112,6 +121,17 @@ export class Intake {
       { digest, ...result });
   }
 
+  // 撤回目标上的待重审件或迟到重送件统一关闭为 WITHDRAWN 终局并清除保留密文。
+  closeTargeted(peer, message, packet, digest, now) {
+    const receipt = closeReceipt(packet, { outcome: 'REJECTED', reason: 'WITHDRAWN' }, this.identity, now);
+    this.db.run(`INSERT INTO incoming VALUES (?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(peer,message) DO UPDATE SET packet=NULL, outcome='REJECTED', reason='WITHDRAWN',
+      last_attempt=excluded.last_attempt, receipt=excluded.receipt`,
+    peer, message, digest, null, 'REJECTED', 'WITHDRAWN', now, packet.header.expires, json(receipt));
+    return event(message, { ...incomingSummary(this.incoming(peer, message)), receipt },
+      { digest, outcome: 'REJECTED', reason: 'WITHDRAWN', withdrawn: true });
+  }
+
   retry(input, now) {
     shape(input, ['peer', 'message']);
     const row = this.incoming(input.peer, input.message);
@@ -120,6 +140,12 @@ export class Intake {
       return event(input.message, { ...incomingSummary(row), receipt: parse(row.receipt) });
     }
     ensure(row.packet, 'INTEGRITY', '待重审收件缺少原密文');
+    const target = this.db.one('SELECT withdrawal_id FROM withdrawal_targets WHERE peer=? AND message=?',
+      input.peer, input.message);
+    if (target) {
+      const packet = parse(row.packet);
+      return this.closeTargeted(input.peer, input.message, packet, row.packet_hash, now);
+    }
     return this.receive(parse(row.packet), now);
   }
 
